@@ -30,9 +30,3 @@ Controleer vanaf een LAN-client die de MikroTik als DNS-server gebruikt of een t
 Het script herkent zijn records aan het commentaar **managed by dhcp-to-dns for <MAC>**. Opruiming beperkt zich tot ingeschakelde A-records met dit kenmerk in de ingestelde zone en het ingestelde subnet. Vlak vóór verwijdering controleert het script opnieuw of de combinatie van MAC- en IP-adres nog bij een actieve lease hoort. Bij nul actieve leases in het subnet breekt de opruimstap af.
 
 Schakel de schedulertaak uit om geplande wijzigingen te stoppen. Reeds aangemaakte records blijven staan. Controleer het eigendomskenmerk van afzonderlijke records voordat je ze handmatig verwijdert.
-
-## Teststatus en herkomst
-
-**Getest op een CCR1036-8G-2S+ met RouterOS 7.25.2.** De diagnose las 33 gebonden leases, voegde 23 A-records toe en verifieerde één DNS-resolutie. De geplande proefrun verhoogde de scriptteller en de job verdween na afloop. De beheerder bevestigde daarna dat de geactiveerde taak naar behoren werkt. De GitHub-versie gebruikt voorbeeldnetwerkwaarden en is niet afzonderlijk op de router uitgevoerd.
-
-Deze zelfstandige vervanger ontstond bij het oplossen van een vastgelopen oudere variant van [Eworm dhcp-to-dns](https://github.com/eworm-de/routeros-scripts/blob/main/doc/dhcp-to-dns.md). Het commentaarformaat is behouden om bestaande beheerde records te herkennen.
