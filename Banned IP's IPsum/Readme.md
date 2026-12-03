@@ -30,16 +30,3 @@ Als de teller stijgt maar een startmelding ontbreekt, controleer ook **System �
 
 De overgang naar de actieve lijst is niet atomair. Het script verwijdert eerst de vorige beheerde vermeldingen en verplaatst daarna de nieuwe. Bewaar vóór de eerste run een herstelkopie van de bestaande beheerde vermeldingen. Bij een onderbreking tijdens die overgang pauzeer je de taak, controleer je de aantallen in **ipsum** en **ipsum-new** en herstel je zo nodig de eerdere vermeldingen uit die kopie.
 
-## Gecontroleerde testrun
-
-**VERIFIED** · CCR1036-8G-2S+, RouterOS 7.25.2, geplande uitvoering op 3 december 2026.
-
-| Controle | Uitkomst |
-| --- | --- |
-| Start en einde volgens de routerklok | 12:35:10–12:37:24 |
-| Duur | 2 minuten en 14 seconden |
-| Scheduler Run Count | 10 → 11 |
-| Beheerde vermeldingen in de actieve lijst | 16.990 |
-| Geweigerde vermeldingen | 0 |
-
-De eerdere uitleestest bevestigde dat `/file read ... as-value` een blok van 32.768 bytes teruggeeft aan het script. Uitval tijdens de overgang naar de actieve lijst is niet getest.
