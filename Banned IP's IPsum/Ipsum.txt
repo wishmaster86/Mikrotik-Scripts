@@ -1,26 +1,29 @@
 # ============================================================
-# IPsum blacklist importer for MikroTik RouterOS v7
+# IPsum Blacklist Importer
+# MikroTik RouterOS 7.25.2
+#
+# Designed to run directly from:
+# System -> Scheduler -> On Event
 #
 # Source:
 # https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt
 #
-# Existing production address list:
+# Production address-list:
 #   ipsum
 #
-# Temporary address list:
+# Temporary address-list:
 #   ipsum-new
 #
-# Entries managed by this script use:
+# Managed entries:
 #   comment="IPsum managed"
 #
-# Manually-added entries in list=ipsum with another comment
-# will NOT be removed.
+# Manual entries with another comment are preserved.
 # ============================================================
 
 
-# -----------------------------
+# ------------------------------------------------------------
 # Configuration
-# -----------------------------
+# ------------------------------------------------------------
 
 :local url "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt"
 :local fileName "ipsum-level3.txt"
@@ -30,155 +33,231 @@
 
 :local entryComment "IPsum managed"
 
-# Maximum supported /file read chunk size
 :local chunkSize 32768
+:local minimumEntries 1000
 
 
-# -----------------------------
-# Start
-# -----------------------------
+# ------------------------------------------------------------
+# Start logging
+# ------------------------------------------------------------
 
-:log info "IPsum: starting blacklist update"
+:local startDate [/system clock get date]
+:local startTime [/system clock get time]
+
+:log info "[IPsum] =================================================="
+:log info ("[IPsum] UPDATE STARTED - " . $startDate . " " . $startTime)
 
 
-# -----------------------------
-# Remove old downloaded file
-# -----------------------------
+# ------------------------------------------------------------
+# Count current production entries
+# ------------------------------------------------------------
 
-:if ([:len [/file find where name=$fileName]] > 0) do={
-    /file remove [find where name=$fileName]
+:local oldTotalCount [/ip firewall address-list print count-only where list=$finalList]
+
+:local oldManagedCount [/ip firewall address-list print count-only where list=$finalList and comment=$entryComment]
+
+:log info ("[IPsum] Current total entries: " . $oldTotalCount)
+:log info ("[IPsum] Current managed entries: " . $oldManagedCount)
+
+
+# ------------------------------------------------------------
+# Remove old downloaded file if present
+# ------------------------------------------------------------
+
+:local oldFile [/file find where name=$fileName]
+
+:if ([:len $oldFile] > 0) do={
+
+    :log info ("[IPsum] Removing previous download: " . $fileName)
+
+    /file remove $oldFile
 }
 
 
-# -----------------------------
-# Clean temporary address list
-# -----------------------------
+# ------------------------------------------------------------
+# Remove leftover temporary entries
+# ------------------------------------------------------------
 
-/ip firewall address-list remove [find where list=$tempList]
+:local tempIDs [/ip firewall address-list find where list=$tempList]
+
+:if ([:len $tempIDs] > 0) do={
+
+    :local oldTempCount [/ip firewall address-list print count-only where list=$tempList]
+
+    :log warning ("[IPsum] Removing " . $oldTempCount . " leftover temporary entries")
+
+    /ip firewall address-list remove $tempIDs
+}
 
 
-# -----------------------------
-# Download new blacklist
-# -----------------------------
+# ------------------------------------------------------------
+# Download IPsum
+# ------------------------------------------------------------
 
-:log info "IPsum: downloading blacklist"
+:log info "[IPsum] Downloading blacklist..."
 
 :local fetchOK false
+:local fetchStatus ""
 
-:onerror fetchError in={
 
-    :local fetchResult [/tool fetch \
-        url=$url \
-        dst-path=$fileName \
-        check-certificate=yes \
-        as-value]
+:do {
 
-    :if (($fetchResult->"status") = "finished") do={
+    :local fetchResult [/tool fetch url=$url dst-path=$fileName check-certificate=yes as-value]
+
+    :set fetchStatus ($fetchResult->"status")
+
+    :if ($fetchStatus = "finished") do={
+
         :set fetchOK true
+
     }
 
-} do={
+} on-error={
 
-    :log error ("IPsum: download failed - " . $fetchError)
+    :set fetchOK false
+
+    :log error "[IPsum] Download command generated an error"
 
 }
 
 
-# Stop if download failed
-:if (!$fetchOK) do={
-    :log error "IPsum: update aborted because download failed"
+# ------------------------------------------------------------
+# Verify download result
+# ------------------------------------------------------------
+
+:if ($fetchOK = false) do={
+
+    :log error ("[IPsum] UPDATE FAILED - fetch status: " . $fetchStatus)
+    :log error "[IPsum] Existing blacklist was NOT modified"
+    :log info "[IPsum] =================================================="
+
     :error "IPsum download failed"
 }
 
 
-# -----------------------------
+:log info "[IPsum] Download completed successfully"
+
+
+# ------------------------------------------------------------
 # Verify downloaded file exists
-# -----------------------------
+# ------------------------------------------------------------
 
-:local fileID [/file find where name=$fileName]
+:local downloadedFile [/file find where name=$fileName]
 
-:if ([:len $fileID] = 0) do={
-    :log error "IPsum: downloaded file does not exist"
-    :error "IPsum file missing"
+:if ([:len $downloadedFile] = 0) do={
+
+    :log error "[IPsum] UPDATE FAILED - downloaded file not found"
+    :log error "[IPsum] Existing blacklist was NOT modified"
+    :log info "[IPsum] =================================================="
+
+    :error "IPsum downloaded file missing"
 }
 
 
-# -----------------------------
-# Get downloaded file size
-# -----------------------------
+# ------------------------------------------------------------
+# Determine file size
+# ------------------------------------------------------------
 
-:local fileSize [/file get $fileID size]
+:local fileSize [/file get $downloadedFile size]
 
-:log info ("IPsum: downloaded " . $fileSize . " bytes")
+:log info ("[IPsum] Downloaded file size: " . $fileSize . " bytes")
 
 
-# Reject suspiciously small file
+# ------------------------------------------------------------
+# File-size sanity check
+# ------------------------------------------------------------
+
 :if ($fileSize < 1000) do={
 
-    :log error ("IPsum: downloaded file is unexpectedly small: " . $fileSize . " bytes")
+    :log error ("[IPsum] UPDATE FAILED - downloaded file too small: " . $fileSize . " bytes")
+    :log error "[IPsum] Existing blacklist was NOT modified"
 
-    /file remove $fileID
+    /file remove $downloadedFile
+
+    :log info "[IPsum] =================================================="
 
     :error "IPsum downloaded file too small"
 }
 
 
-# -----------------------------
+# ------------------------------------------------------------
 # Parser variables
-# -----------------------------
+# ------------------------------------------------------------
 
 :local offset 0
 :local carry ""
+
 :local imported 0
 :local rejected 0
 
+:log info "[IPsum] Starting blacklist parser"
 
-# -----------------------------
+
+# ------------------------------------------------------------
 # Read file in chunks
-# -----------------------------
+#
+# RouterOS /file read returns an array containing "data".
+#
+# Use as-value to capture the returned data in the script.
+#
+# Maximum supported chunk-size:
+# 32768 bytes
+# ------------------------------------------------------------
 
 :while ($offset < $fileSize) do={
 
     :local readSize $chunkSize
 
-    # Reduce final chunk if necessary
+
+    # --------------------------------------------------------
+    # Reduce size of final chunk
+    # --------------------------------------------------------
+
     :if (($offset + $readSize) > $fileSize) do={
+
         :set readSize ($fileSize - $offset)
+
     }
 
 
-    # -----------------------------
+    # --------------------------------------------------------
     # Read chunk
-    #
-    # IMPORTANT:
-    # as-value is required so that
-    # ($readResult->"data") works.
-    # -----------------------------
+    # --------------------------------------------------------
 
-    :local readResult [/file read \
-        file=$fileName \
-        offset=$offset \
-        chunk-size=$readSize \
-        as-value]
+    :local readResult [/file read file=$fileName offset=$offset chunk-size=$readSize as-value]
 
     :local data ($readResult->"data")
 
 
-    # -----------------------------
-    # Combine previous incomplete
-    # line with new chunk
-    # -----------------------------
+    # --------------------------------------------------------
+    # Verify that file data was returned
+    # --------------------------------------------------------
+
+    :if ([:typeof $data] = "nil") do={
+
+        :log error ("[IPsum] FILE READ FAILED at offset " . $offset)
+        :log error "[IPsum] Existing blacklist was NOT modified"
+
+        :error "IPsum file read failed"
+    }
+
+
+    # --------------------------------------------------------
+    # Add unfinished line from previous chunk
+    # --------------------------------------------------------
 
     :set data ($carry . $data)
+
     :set carry ""
 
 
-    # -----------------------------
-    # Parse newline-separated IPs
-    # -----------------------------
+    # --------------------------------------------------------
+    # Parse complete lines
+    # --------------------------------------------------------
 
     :local position 0
     :local dataLength [:len $data]
+
     :local lineEnd [:find $data "\n" $position]
 
 
@@ -187,181 +266,272 @@
         :local line [:pick $data $position $lineEnd]
 
 
-        # -----------------------------
-        # Remove CR from CRLF lines
-        # -----------------------------
+        # ----------------------------------------------------
+        # Remove CR from CRLF line endings
+        # ----------------------------------------------------
 
         :if ([:len $line] > 0) do={
 
             :if ([:pick $line ([:len $line] - 1) [:len $line]] = "\r") do={
+
                 :set line [:pick $line 0 ([:len $line] - 1)]
+
             }
+
         }
 
 
-        # -----------------------------
-        # Add address
-        # -----------------------------
+        # ----------------------------------------------------
+        # Import address
+        # ----------------------------------------------------
 
         :if ([:len $line] > 0) do={
 
             :local addOK true
 
-            :onerror addError in={
 
-                /ip firewall address-list add \
-                    list=$tempList \
-                    address=$line \
-                    comment=$entryComment
+            :do {
 
-            } do={
+                /ip firewall address-list add list=$tempList address=$line comment=$entryComment
+
+            } on-error={
 
                 :set addOK false
 
             }
 
 
-            :if ($addOK) do={
+            :if ($addOK = true) do={
 
                 :set imported ($imported + 1)
 
             } else={
 
                 :set rejected ($rejected + 1)
-                :log warning ("IPsum: rejected invalid entry: " . $line)
 
             }
+
         }
 
 
-        # Move to next line
+        # ----------------------------------------------------
+        # Next line
+        # ----------------------------------------------------
+
         :set position ($lineEnd + 1)
+
         :set lineEnd [:find $data "\n" $position]
+
     }
 
 
-    # -----------------------------
-    # Save incomplete final line
-    # for the next chunk
-    # -----------------------------
+    # --------------------------------------------------------
+    # Save unfinished line for next chunk
+    # --------------------------------------------------------
 
     :if ($position < $dataLength) do={
+
         :set carry [:pick $data $position $dataLength]
+
     }
 
 
-    # Advance offset
+    # --------------------------------------------------------
+    # Move file offset
+    # --------------------------------------------------------
+
     :set offset ($offset + $readSize)
+
 }
 
 
-# -----------------------------
-# Process final leftover line
-# if file does not end in newline
-# -----------------------------
+# ------------------------------------------------------------
+# Process final line if file does not end with newline
+# ------------------------------------------------------------
 
 :if ([:len $carry] > 0) do={
 
-    # Remove possible CR
+
+    # Remove CR if present
     :if ([:pick $carry ([:len $carry] - 1) [:len $carry]] = "\r") do={
+
         :set carry [:pick $carry 0 ([:len $carry] - 1)]
-    }
-
-
-    :local addOK true
-
-    :onerror addError in={
-
-        /ip firewall address-list add \
-            list=$tempList \
-            address=$carry \
-            comment=$entryComment
-
-    } do={
-
-        :set addOK false
 
     }
 
 
-    :if ($addOK) do={
+    :local finalAddOK true
+
+
+    :do {
+
+        /ip firewall address-list add list=$tempList address=$carry comment=$entryComment
+
+    } on-error={
+
+        :set finalAddOK false
+
+    }
+
+
+    :if ($finalAddOK = true) do={
 
         :set imported ($imported + 1)
 
     } else={
 
         :set rejected ($rejected + 1)
-        :log warning ("IPsum: rejected invalid final entry: " . $carry)
 
     }
+
 }
 
 
-# -----------------------------
+# ------------------------------------------------------------
+# Count temporary entries
+# ------------------------------------------------------------
+
+:local temporaryCount [/ip firewall address-list print count-only where list=$tempList]
+
+:log info "[IPsum] Parser completed"
+:log info ("[IPsum] Imported addresses: " . $imported)
+:log info ("[IPsum] Rejected addresses: " . $rejected)
+:log info ("[IPsum] Temporary list entries: " . $temporaryCount)
+
+
+# ------------------------------------------------------------
 # Sanity check
 #
-# If fewer than 1000 entries
-# imported, keep the old list.
-# -----------------------------
+# Never replace production list if fewer than 1000 addresses
+# were imported.
+# ------------------------------------------------------------
 
-:if ($imported < 1000) do={
+:if ($temporaryCount < $minimumEntries) do={
 
-    :log error ("IPsum: only " . $imported . " addresses imported - keeping existing blacklist")
+    :log error "[IPsum] SANITY CHECK FAILED"
+    :log error ("[IPsum] Only " . $temporaryCount . " addresses were imported")
+    :log error ("[IPsum] Minimum required: " . $minimumEntries)
+    :log error "[IPsum] Existing blacklist will remain active"
 
-    /ip firewall address-list remove [find where list=$tempList]
 
-    :if ([:len [/file find where name=$fileName]] > 0) do={
-        /file remove [find where name=$fileName]
+    :local failedTemp [/ip firewall address-list find where list=$tempList]
+
+    :if ([:len $failedTemp] > 0) do={
+
+        /ip firewall address-list remove $failedTemp
+
     }
 
-    :error "IPsum import sanity check failed"
+
+    :local failedFile [/file find where name=$fileName]
+
+    :if ([:len $failedFile] > 0) do={
+
+        /file remove $failedFile
+
+    }
+
+
+    :log error "[IPsum] UPDATE FAILED"
+    :log info "[IPsum] =================================================="
+
+    :error "IPsum sanity check failed"
 }
 
 
-# -----------------------------
-# Import successful
-# -----------------------------
+# ------------------------------------------------------------
+# New list passed validation
+# ------------------------------------------------------------
 
-:log info ("IPsum: successfully parsed " . $imported . " addresses")
+:log info ("[IPsum] New blacklist validated successfully: " . $temporaryCount . " addresses")
 
-:if ($rejected > 0) do={
-    :log warning ("IPsum: rejected " . $rejected . " invalid entries")
+
+# ------------------------------------------------------------
+# Remove previous IPsum-managed addresses
+#
+# Entries in 'ipsum' with another comment are preserved.
+# ------------------------------------------------------------
+
+:local oldManagedIDs [/ip firewall address-list find where list=$finalList and comment=$entryComment]
+
+:local removeCount [:len $oldManagedIDs]
+
+:log info ("[IPsum] Removing previous managed entries: " . $removeCount)
+
+
+:if ($removeCount > 0) do={
+
+    /ip firewall address-list remove $oldManagedIDs
+
 }
 
 
-# -----------------------------
-# Remove previous managed IPsum
-# entries from production list
-# -----------------------------
+# ------------------------------------------------------------
+# Promote temporary entries to production
+# ------------------------------------------------------------
 
-:log info "IPsum: replacing existing managed blacklist"
-
-/ip firewall address-list remove [
-    find where list=$finalList comment=$entryComment
-]
+:log info ("[IPsum] Activating new blacklist: " . $temporaryCount . " addresses")
 
 
-# -----------------------------
-# Move temporary entries into
-# production list
-# -----------------------------
+:foreach entryID in=[/ip firewall address-list find where list=$tempList] do={
 
-/ip firewall address-list set \
-    [find where list=$tempList] \
-    list=$finalList
+    /ip firewall address-list set $entryID list=$finalList
 
-
-# -----------------------------
-# Delete downloaded file
-# -----------------------------
-
-:if ([:len [/file find where name=$fileName]] > 0) do={
-    /file remove [find where name=$fileName]
 }
 
 
-# -----------------------------
+# ------------------------------------------------------------
+# Verify production list
+# ------------------------------------------------------------
+
+:local finalTotalCount [/ip firewall address-list print count-only where list=$finalList]
+
+:local finalManagedCount [/ip firewall address-list print count-only where list=$finalList and comment=$entryComment]
+
+:log info ("[IPsum] Final total entries: " . $finalTotalCount)
+:log info ("[IPsum] Final managed entries: " . $finalManagedCount)
+
+
+# ------------------------------------------------------------
+# Verify promotion
+# ------------------------------------------------------------
+
+:if ($finalManagedCount < $minimumEntries) do={
+
+    :log error ("[IPsum] WARNING - final managed count unexpectedly low: " . $finalManagedCount)
+
+} else={
+
+    :log info "[IPsum] Production blacklist verification successful"
+
+}
+
+
+# ------------------------------------------------------------
+# Remove downloaded source file
+# ------------------------------------------------------------
+
+:local finishedFile [/file find where name=$fileName]
+
+:if ([:len $finishedFile] > 0) do={
+
+    /file remove $finishedFile
+
+    :log info "[IPsum] Downloaded source file removed"
+
+}
+
+
+# ------------------------------------------------------------
 # Finished
-# -----------------------------
+# ------------------------------------------------------------
 
-:log info ("IPsum: update complete - imported=" . $imported . " rejected=" . $rejected)
+:local finishDate [/system clock get date]
+:local finishTime [/system clock get time]
+
+:log info "[IPsum] UPDATE SUCCESSFUL"
+:log info ("[IPsum] Old managed entries: " . $oldManagedCount)
+:log info ("[IPsum] New managed entries: " . $finalManagedCount)
+:log info ("[IPsum] Rejected entries: " . $rejected)
+:log info ("[IPsum] Finished - " . $finishDate . " " . $finishTime)
+:log info "[IPsum] =================================================="
