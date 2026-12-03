@@ -1,0 +1,161 @@
+{
+    # DHCP-to-DNS synchronization for the configured DHCP network.
+    # Set to true only after reviewing the dry-run output.
+    :local applyChanges false
+    :local removeStale false
+    :local currentJob [:jobname]
+    :if ([:len $currentJob] > 0) do={
+        :if ([/system script job print count-only where script=$currentJob] > 1) do={
+            :error "DHCP-to-DNS is already running"
+        }
+    }
+    :local dnsZone "home.arpa"
+    :local dhcpSubnet 192.168.88.0/24
+    :local managedPrefix "managed by dhcp-to-dns for "
+    :local proposedNames [:toarray ""]
+    :local proposedOwners [:toarray ""]
+    :local duplicateNames [:toarray ""]
+    :local dnsAdds 0
+    :local dnsUpdates 0
+    :local dnsUnchanged 0
+    :local dnsDuplicates 0
+    :local dnsExistingConflicts 0
+    :local boundLeaseIds [/ip dhcp-server lease find where status=bound]
+    :local subnetLeases 0
+    :local invalidLeaseIps 0
+
+    :foreach leaseId in=$boundLeaseIds do={
+        :local leaseIp [:toip [/ip dhcp-server lease get $leaseId active-address]]
+        :local leaseMac [/ip dhcp-server lease get $leaseId mac-address]
+        :local hostLabel [:convert from=raw to=raw transform=lc [/ip dhcp-server lease get $leaseId host-name]]
+        :local cleanLabel ""
+        :if ([:typeof $leaseIp] != "ip") do={ :set invalidLeaseIps ($invalidLeaseIps + 1) }
+        :if ($leaseIp in $dhcpSubnet) do={
+            :set subnetLeases ($subnetLeases + 1)
+            :if ([:len $hostLabel] > 0) do={
+                :for charIndex from=0 to=([:len $hostLabel] - 1) do={
+                    :local hostChar [:pick $hostLabel $charIndex ($charIndex + 1)]
+                    :if ($hostChar != " ") do={ :set cleanLabel ($cleanLabel . $hostChar) }
+                }
+            }
+            :if ([:len $cleanLabel] = 0 || !($cleanLabel ~ "^[a-z0-9]([a-z0-9-]*[a-z0-9])?\$") || [:len $cleanLabel] > 63) do={
+                :set cleanLabel ""
+                :for charIndex from=0 to=([:len [:tostr $leaseMac]] - 1) do={
+                    :local macChar [:pick [:tostr $leaseMac] $charIndex ($charIndex + 1)]
+                    :if ($macChar = ":") do={ :set macChar "-" }
+                    :set cleanLabel ($cleanLabel . $macChar)
+                }
+                :set cleanLabel [:convert from=raw to=raw transform=lc $cleanLabel]
+            }
+
+            :local dnsName ($cleanLabel . "." . $dnsZone)
+            :local dnsOwner ($managedPrefix . $leaseMac)
+            :if ([:len [:tostr ($proposedNames->$dnsName)]] > 0) do={
+                :set ($duplicateNames->$dnsName) true
+                :set dnsDuplicates ($dnsDuplicates + 1)
+            } else={
+                :set ($proposedNames->$dnsName) $leaseIp
+                :set ($proposedOwners->$dnsName) $dnsOwner
+            }
+        }
+    }
+
+    :foreach dnsName,leaseIp in=$proposedNames do={
+        :if (($duplicateNames->$dnsName) = true) do={
+            :put ("SKIP DUPLICATE " . $dnsName)
+        } else={
+            :local dnsOwner ($proposedOwners->$dnsName)
+            :local existingIds [/ip dns static find where name=$dnsName]
+            :if ([:len $existingIds] = 0) do={
+                :set dnsAdds ($dnsAdds + 1)
+                :if ($applyChanges = true) do={
+                    /ip dns static add name=$dnsName type=A address=$leaseIp ttl=5m comment=$dnsOwner
+                }
+                :put ("ADD " . $dnsName . " " . $leaseIp)
+            } else={
+                :local existingId ($existingIds->0)
+                :local existingType [/ip dns static get $existingId type]
+                :local existingComment [/ip dns static get $existingId comment]
+                :local existingDisabled [/ip dns static get $existingId disabled]
+                :if ([:len $existingIds] != 1 || $existingType != "A" || $existingComment != $dnsOwner || $existingDisabled = true) do={
+                    :set dnsExistingConflicts ($dnsExistingConflicts + 1)
+                    :put ("KEEP EXISTING " . $dnsName)
+                } else={
+                    :if ([:toip [/ip dns static get $existingId address]] = $leaseIp) do={
+                        :set dnsUnchanged ($dnsUnchanged + 1)
+                    } else={
+                        :set dnsUpdates ($dnsUpdates + 1)
+                        :if ($applyChanges = true) do={
+                            /ip dns static set $existingId address=$leaseIp ttl=5m
+                        }
+                        :put ("UPDATE " . $dnsName . " " . $leaseIp)
+                    }
+                }
+            }
+        }
+    }
+
+    :local syncSummary ("bound=" . [:len $boundLeaseIds] . " in-subnet=" . $subnetLeases . " invalid-ip=" . $invalidLeaseIps . " add=" . $dnsAdds . " update=" . $dnsUpdates . " unchanged=" . $dnsUnchanged . " duplicate-names=" . [:len $duplicateNames] . " extra-leases=" . $dnsDuplicates . " existing-conflicts=" . $dnsExistingConflicts)
+    :if ($applyChanges = true) do={
+        :log info ("[DHCP-to-DNS] " . $syncSummary)
+    } else={
+        :put ("DRY RUN " . $syncSummary)
+    }
+
+{
+    :local dnsSuffix ("." . $dnsZone)
+    :local managedPrefix "managed by dhcp-to-dns for "
+    :local livePairs [:toarray ""]
+    :local liveCount 0
+    :local managedCount 0
+    :local staleCount 0
+    :local removedCount 0
+
+    :foreach leaseId in=[/ip dhcp-server lease find where status=bound] do={
+        :local leaseIp [:toip [/ip dhcp-server lease get $leaseId active-address]]
+        :if ($leaseIp in $dhcpSubnet) do={
+            :local leaseMac [/ip dhcp-server lease get $leaseId mac-address]
+            :local leaseKey ([:tostr $leaseMac] . "/" . [:tostr $leaseIp])
+            :set ($livePairs->$leaseKey) true
+            :set liveCount ($liveCount + 1)
+        }
+    }
+
+    :if ($liveCount = 0) do={ :error "Geen actieve leases in het subnet, opruimproef afgebroken" }
+
+    :foreach recordId in=[/ip dns static find where type=A and disabled=no and comment~"^managed by dhcp-to-dns for "] do={
+        :local dnsName [/ip dns static get $recordId name]
+        :local dnsIp [:toip [/ip dns static get $recordId address]]
+        :local nameLength [:len $dnsName]
+        :local suffixLength [:len $dnsSuffix]
+        :if ($nameLength > $suffixLength && $dnsIp in $dhcpSubnet) do={
+            :if ([:pick $dnsName ($nameLength - $suffixLength) $nameLength] = $dnsSuffix) do={
+                :local recordComment [/ip dns static get $recordId comment]
+                :local recordMac [:pick $recordComment [:len $managedPrefix] [:len $recordComment]]
+                :if ($recordMac ~ "^([0-9A-Fa-f][0-9A-Fa-f]:){5}[0-9A-Fa-f][0-9A-Fa-f]\$") do={
+                    :set managedCount ($managedCount + 1)
+                    :local recordKey ($recordMac . "/" . [:tostr $dnsIp])
+                    :if (($livePairs->$recordKey) != true) do={
+                        :if ($applyChanges = true && $removeStale = true) do={
+                            :local matchingNow [/ip dhcp-server lease find where status=bound and mac-address=$recordMac and active-address=$dnsIp]
+                            :if ([:len $matchingNow] = 0) do={
+                                /ip dns static remove $recordId
+                                :set removedCount ($removedCount + 1)
+                            }
+                        }
+                        :set staleCount ($staleCount + 1)
+                        :put ("STALE " . $dnsName . " " . $dnsIp)
+                    }
+                }
+            }
+        }
+    }
+
+    :local cleanupSummary ("active=" . $liveCount . " managed=" . $managedCount . " stale=" . $staleCount . " removed=" . $removedCount)
+    :if ($applyChanges = true) do={
+        :log info ("[DHCP-to-DNS] Cleanup " . $cleanupSummary)
+    } else={
+        :put ("CLEANUP DRY RUN " . $cleanupSummary)
+    }
+}
+}
